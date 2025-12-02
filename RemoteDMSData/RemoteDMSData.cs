@@ -77,14 +77,16 @@ namespace RemoteDMSData
 		private String _remoteDMS;
 		private Guid _authTicket;
 		private Connection _conn;
+		private IGQIUpdater _updater;
 
-		private AlarmCollection _alarmCollection = new AlarmCollection();	
+		private AlarmCollection _alarmCollection;
 
 		public OnInitOutputArgs OnInit(OnInitInputArgs args)
         {
 			// Initialize the data source
 			// See: https://aka.dataminer.services/igqioninit-oninit
-			_logger = args.Logger;	
+			_logger = args.Logger;
+			
 
 			return default;
         }
@@ -119,6 +121,7 @@ namespace RemoteDMSData
 				new GQIStringColumn("Parameter Name"),
 				new GQIStringColumn("Value"),
 				new GQIStringColumn("Severity"),
+				new GQIDateTimeColumn("Time"),
 			};
 		}
 		   
@@ -126,7 +129,7 @@ namespace RemoteDMSData
         {
 			// Prepare data source for fetching
 			// See: https://aka.dataminer.services/igqionpreparefetch-onpreparefetch
-
+			
 			Connect();
 			Subscribe();
 
@@ -186,29 +189,27 @@ namespace RemoteDMSData
 		{
 			_logger.Debug($"Received message of type {e.Message.GetType().Name} from remote DMS {_remoteDMS}.");
 
-			if (e.Message is AlarmEventMessage)
-			{
-				return;
-			}
-
-			_alarmCollection.AddAlarm((AlarmEventMessage)e.Message);
+			if (e.Message is AlarmEventMessage && _alarmCollection != null)
+				_alarmCollection.AddAlarm((AlarmEventMessage)e.Message);
 		}
 
 		public void OnStartUpdates(IGQIUpdater updater)
         {
             // Enable the data source to send updates
             // See: https://aka.dataminer.services/igqiupdateable-onstartupdates
-        }
+			_updater = updater;
+			_alarmCollection = new AlarmCollection(_updater);
+		}
 
         public GQIPage GetNextPage(GetNextPageInputArgs args)
         {
             // Define data source rows
             // See: https://aka.dataminer.services/igqidatasource-getnextpage
-            return new GQIPage(Array.Empty<GQIRow>())
-            {
-                HasNextPage = false,
-            };
-        }
+			if (_alarmCollection != null)
+				return _alarmCollection.ToGQIPage();
+
+			return new GQIPage(new GQIRow[0]);
+		}
 
         public void OnStopUpdates()
         {
@@ -230,6 +231,12 @@ namespace RemoteDMSData
 
 	internal class AlarmCollection
 	{
+		private IGQIUpdater _updater;
+		public AlarmCollection(IGQIUpdater updater)
+		{
+			_updater = updater;
+		}
+
 		internal GQIPage ToGQIPage()
 		{
 			return new GQIPage(ToGQIRows().ToArray())
@@ -243,19 +250,24 @@ namespace RemoteDMSData
 			var rows = new List<GQIRow>();
 			foreach (var alarm in _alarms.Values)
 			{
-				var row = new GQIRow(alarm.TreeID.ToString(), new GQICell[]
-				{
-					new GQICell() { Value = alarm.TreeID.ToString() },
-					new GQICell() { Value = alarm.ElementName },
-					new GQICell() { Value = alarm.ParameterName},
-					new GQICell() { Value = alarm.Value.ToString() },
-					new GQICell() { Value = alarm.Severity.ToString() },
-				});
-
-				rows.Add(row);
+				rows.Add(AlarmToRow(alarm));
 			}
 			return rows;
 		}
+
+		private GQIRow AlarmToRow(AlarmEventMessage alarm)
+		{
+			return new GQIRow(alarm.TreeID.ToString(), new GQICell[]
+			{
+				new GQICell() { Value = alarm.TreeID.ToString() },
+				new GQICell() { Value = alarm.ElementName },
+				new GQICell() { Value = alarm.ParameterName},
+				new GQICell() { Value = alarm.Value.ToString() },
+				new GQICell() { Value = alarm.Severity.ToString() },
+				new GQICell() { Value = alarm.TimeOfArrival.ToUniversalTime() },	
+			});
+		}
+
 
 		ConcurrentDictionary<AlarmTreeID, AlarmEventMessage> _alarms = new ConcurrentDictionary<AlarmTreeID, AlarmEventMessage>();	
 
@@ -263,7 +275,19 @@ namespace RemoteDMSData
 		{
 			// Add alarm to collection
 			// ...
-			_alarms.AddOrUpdate(alarm.TreeID, alarm, (key, oldValue) => alarm);
+			if (_alarms.ContainsKey(alarm.TreeID))
+			{
+				_alarms.AddOrUpdate(alarm.TreeID, alarm, (key, oldValue) => alarm);
+				_updater.UpdateRow(AlarmToRow(alarm));
+			}
+			else
+			{
+				_alarms.TryAdd(alarm.TreeID, alarm);
+				_updater.AddRow(AlarmToRow(alarm));
+			}
+			//_alarms.AddOrUpdate(alarm.TreeID, alarm, (key, oldValue) => alarm);
+
+			
 		}
 	}
 }
